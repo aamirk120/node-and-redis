@@ -1,0 +1,103 @@
+// Prisma schema — Phase 4 domain models for the Distributed Payments Lab.
+// Aligns with ARCHITECTURE.md §5 (orders, payments, idempotency_keys).
+//
+// Design notes:
+// - We intentionally do NOT add a DB-level "one SUCCEEDED payment per order" partial unique
+//   here so the "unsafe pay" demo can still insert duplicate succeeded rows for teaching.
+//   Production systems often add partial uniques or strict state machines instead.
+// - Idempotency rows use a composite unique on (route, idempotency_key) so the same
+//   client key cannot fork two different in-flight interpretations for the same endpoint.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// --- Lifecycle enums (stored as Postgres enums via Prisma Migrate) ------------
+
+enum OrderStatus {
+  PENDING // created, not yet successfully paid
+  PAID // at least one successful payment path marked order settled (lab simplification)
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  FAILED
+}
+
+enum IdempotencyKeyStatus {
+  IN_FLIGHT
+  COMPLETED
+  FAILED
+}
+
+// --- Orders --------------------------------------------------------------------
+
+model Order {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  status      OrderStatus @default(PENDING)
+  /// Monetary amount in minor units (cents) — integer avoids float drift.
+  amountCents Int         @map("amount_cents")
+  createdAt   DateTime    @default(now()) @map("created_at")
+  updatedAt   DateTime    @updatedAt @map("updated_at")
+
+  payments Payment[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@map("orders")
+}
+
+// --- Payments ----------------------------------------------------------------
+
+model Payment {
+  id        String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId   String        @map("order_id") @db.Uuid
+  status    PaymentStatus @default(PENDING)
+  /// Optional copy of the client idempotency key used for this attempt (audit / joins).
+  idempotencyKey String?  @map("idempotency_key")
+  createdAt DateTime      @default(now()) @map("created_at")
+  updatedAt DateTime      @updatedAt @map("updated_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([status])
+  @@index([orderId, status])
+  @@index([idempotencyKey])
+  @@map("payments")
+}
+
+// --- Idempotency ledger --------------------------------------------------------
+
+model IdempotencyKey {
+  id               String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// HTTP route scope, e.g. `POST /api/orders/:id/pay` with literal id for lab clarity.
+  route            String
+  /// Opaque client-provided key (UUID string recommended).
+  idempotencyKey   String                 @map("idempotency_key")
+  /// Hash of canonical request body + method (fingerprint) to detect payload reuse abuse.
+  fingerprint      String
+  status           IdempotencyKeyStatus    @default(IN_FLIGHT)
+  /// HTTP status code to replay to duplicate callers once COMPLETED.
+  responseStatus   Int?                   @map("response_status")
+  /// Serialized JSON (or error body) to replay — keep bounded in production.
+  responseBody     String?                @map("response_body") @db.Text
+  /// Optional lease end for in-flight coordination (middleware may clear when done).
+  lockedUntil      DateTime?              @map("locked_until")
+  createdAt        DateTime               @default(now()) @map("created_at")
+  updatedAt        DateTime               @updatedAt @map("updated_at")
+
+  @@unique([route, idempotencyKey])
+  @@index([fingerprint])
+  @@index([status])
+  @@index([lockedUntil])
+  @@map("idempotency_keys")
+}
